@@ -165,6 +165,9 @@ def _summarize(tab, elem_ids, values):
         "steps": num(pick("steps")), "cfg": num(pick("cfg_scale")),
         "seed": num(pick("seed")),
         "batch_count": num(pick("batch_count")), "batch_size": num(pick("batch_size")),
+        "sampler_name": str(pick("sampler_name", "") or ""),
+        "scheduler": str(pick("scheduler", "Automatic") or "Automatic"),
+        "styles": pick("styles", []) or [],
         "model": _model_snapshot(),
     }
 
@@ -260,7 +263,6 @@ def _run(job):
     if not gallery:
         log = str(result[-1]) if result else ""
         return store.finish(job["id"], FAILED, error=_plain(log) or "Forge returned no image.", note=note_box.get("note", ""))
-    images = _keep_images(job["id"], gallery)
     infotext, seed = "", None
     try:
         info = json.loads(result[2])
@@ -268,9 +270,15 @@ def _run(job):
         seed = info.get("seed")
     except Exception:
         pass
-    summary = dict(job["summary"])
+
+    job = dict(job)
+    job["infotext"] = infotext
+    summary = dict(job.get("summary") or {})
     if seed is not None:
         summary["seed_used"] = seed
+    job["summary"] = summary
+
+    images = _keep_images(job["id"], gallery, job)
     gen_info = result[2] if len(result) > 3 and isinstance(result[2], str) else ""
     html_info = result[3] if len(result) > 4 and isinstance(result[3], str) else ""
     return store.finish(job["id"], DONE, images=images, infotext=infotext, summary=summary, note=note_box.get("note", ""),
@@ -291,31 +299,151 @@ def _plain(html_text):
     return re.sub(r"\s+", " ", text).strip()[:600]
 
 
-def _keep_images(job_id, gallery):
+def _samples_format():
+    return (shared.opts.samples_format or "png").lower()
+
+
+def _samples_outdir(tab):
+    """Resolve the exact folder Forge would use. Prefer tab-specific over shared override."""
+    opts = shared.opts
+    key = f"outdir_{tab}_samples"
+    tab_dir = (getattr(opts, key, "") or "").strip()
+    if tab_dir:
+        return os.path.abspath(os.path.expanduser(tab_dir))
+    shared_dir = (getattr(opts, "outdir_samples", "") or "").strip()
+    if shared_dir:
+        return os.path.abspath(os.path.expanduser(shared_dir))
+    from modules.paths_internal import default_output_dir
+    fallback = os.path.join(default_output_dir, f"{tab}-images")
+    return os.path.abspath(fallback)
+
+
+class _DummyP:
+    def __init__(self, job):
+        from modules import shared
+
+        summary = job.get("summary") or {}
+        opts = shared.opts
+
+        self.outpath_samples = _samples_outdir(job["tab"])
+        if not self.outpath_samples:
+            self.outpath_samples = getattr(shared.opts, "outdir_samples", "") or ""
+
+        self.override_settings = {}
+        self.save_to_dirs = opts.save_to_dirs
+        self.sd_model = shared.sd_model
+
+        self.prompt = summary.get("prompt", "")
+        self.negative_prompt = summary.get("negative", "")
+        self.seed = summary.get("seed_used", summary.get("seed"))
+
+        self.width = summary.get("width") or 512
+        self.height = summary.get("height") or 512
+        self.steps = summary.get("steps") or 20
+        self.cfg_scale = summary.get("cfg") or 7
+
+        self.styles = summary.get("styles", []) or []
+        self.sampler_name = summary.get("sampler_name", "")
+        self.scheduler = summary.get("scheduler", "Automatic")
+
+        self.batch_size = summary.get("batch_size") or 1
+        self.batch_count = summary.get("batch_count") or 1
+        self.n_iter = self.batch_count
+
+        self.batch_index = 0
+        self.iteration = 0
+
+        self.all_seeds = [self.seed or 0]
+        self.all_prompts = [self.prompt]
+
+        self.denoising_strength = None
+        self.distilled_cfg_scale = None
+
+        self.sd_model_hash = getattr(shared.sd_model, "sd_model_hash", "")
+
+        self.user = None
+        self.job_timestamp = shared.state.job_timestamp
+
+
+def _save_via_app(job, img):
+    from modules import images, shared
+
+    if not getattr(shared.opts, "samples_save", True):
+        return None
+
+    p = _DummyP(job)
+    outdir = (p.outpath_samples or "").strip()
+    if not outdir:
+        outdir = _samples_outdir(job["tab"])
+    os.makedirs(outdir, exist_ok=True)
+
+    try:
+        result = images.save_image(
+            img,
+            path=outdir,
+            basename="",
+            seed=p.seed,
+            prompt=p.prompt,
+            extension=_samples_format(),
+            info=job.get("infotext"),
+            short_filename=False,
+            no_prompt=False,
+            p=p,
+            existing_info=None,
+            forced_filename=None,
+            save_to_dirs=p.save_to_dirs,
+        )
+        path = result[0] if isinstance(result, (tuple, list)) else result
+        if path and os.path.isfile(path):
+            return os.path.abspath(path)
+    except Exception:
+        traceback.print_exc()
+    return None
+
+
+def _keep_images(job_id, gallery, job):
     from PIL import Image
 
     kept = []
+
     for n, item in enumerate(gallery):
         img = item[0] if isinstance(item, (tuple, list)) else item
+
         path = None
+
         if isinstance(img, str):
             path = os.path.abspath(img)
             try:
                 img = Image.open(path)
             except OSError:
                 continue
+
         if not isinstance(img, Image.Image):
             continue
+
         saved = getattr(img, "already_saved_as", None)
-        if saved:
+
+        if saved and os.path.isfile(saved):
             path = os.path.abspath(saved)
+        elif not path or not os.path.isfile(path):
+            path = _save_via_app(job, img)
+
         if not path or not os.path.isfile(path):
-            path = os.path.join(store.results_dir, f"{job_id}_{n}.png")
-            img.save(path)
+            os.makedirs(store.results_dir, exist_ok=True)
+            ext = _samples_format()
+            path = os.path.join(store.results_dir, f"{job_id}_{n}.{ext}")
+            out = img
+            if ext in ("jpg", "jpeg") and out.mode in ("RGBA", "LA", "P"):
+                out = out.convert("RGB")
+            out.save(path)
+
+        os.makedirs(store.thumbs_dir, exist_ok=True)
         thumb = img.copy()
         thumb.thumbnail((320, 320))
         thumb.convert("RGB").save(os.path.join(store.thumbs_dir, f"{job_id}_{n}.jpg"), quality=85)
+
         kept.append({"path": path, "w": img.width, "h": img.height})
+
     return kept
 
 
@@ -350,6 +478,7 @@ ROUTES = [
     ("POST", "/sd-queue/undo", "body {token}"),
     ("GET", "/sd-queue/jobs/{id}/thumb/{n}", "small JPEG of result n"),
     ("GET", "/sd-queue/jobs/{id}/image/{n}", "full image of result n"),
+    ("POST", "/sd-queue/jobs/{id}/save/{n}", "save image n to Forge's configured output path"),
 ]
 
 
@@ -436,6 +565,61 @@ def _on_app_started(_demo, app: FastAPI):
         if not 0 <= n < len(images) or not os.path.isfile(images[n]["path"]):
             raise HTTPException(404, "This picture is no longer on disk.")
         return FileResponse(images[n]["path"])  # only paths this extension recorded, never a path from the request
+
+
+
+    @app.post("/sd-queue/jobs/{job_id}/save/{n}")
+    def api_save(job_id: str, n: int, body: dict = Body(None)):
+        job = _job_or_404(job_id)
+        imgs = job.get("images") or []
+        if not 0 <= n < len(imgs) or not os.path.isfile(imgs[n]["path"]):
+            raise HTTPException(404, "This picture is no longer on disk.")
+        src = os.path.abspath(imgs[n]["path"])
+        tab = job.get("tab", "txt2img")
+        override = str((body or {}).get("path") or "").strip()
+        save_dir = (getattr(shared.opts, "outdir_save", "") or "").strip()
+        if override:
+            outdir = os.path.abspath(os.path.expanduser(override))
+        elif save_dir:
+            outdir = os.path.abspath(os.path.expanduser(save_dir))
+        else:
+            outdir = _samples_outdir(tab)
+        diag = {
+            "outdir": outdir, "override": override, "outdir_save": save_dir,
+            "outdir_samples": (getattr(shared.opts, "outdir_samples", "") or "").strip(),
+            "outdir_tab": (getattr(shared.opts, f"outdir_{tab}_samples", "") or "").strip(),
+        }
+        print(f"[SD-Queue save] outdir={outdir!r} outdir_save={save_dir!r} override={override!r}", file=sys.stderr)
+        os.makedirs(outdir, exist_ok=True)
+        if os.path.dirname(src) == outdir:
+            return {"saved": src, "diagnostic": diag}
+        from PIL import Image
+        from modules import images as img_mod
+        try:
+            img = Image.open(src)
+        except OSError:
+            raise HTTPException(500, "Could not open source image.")
+        p = _DummyP(job)
+        try:
+            result = img_mod.save_image(
+                img, path=outdir, basename="", seed=p.seed, prompt=p.prompt,
+                extension=_samples_format(), info=job.get("infotext"),
+                short_filename=False, no_prompt=False, p=p,
+                existing_info=None, forced_filename=None, save_to_dirs=False,
+            )
+            path = result[0] if isinstance(result, (tuple, list)) else result
+            if path and os.path.isfile(path):
+                return {"saved": os.path.abspath(path), "diagnostic": diag}
+        except Exception:
+            traceback.print_exc()
+        import shutil
+        dst = os.path.join(outdir, os.path.basename(src))
+        if src != dst:
+            shutil.copy2(src, dst)
+        return {"saved": dst, "diagnostic": diag}
+
+
+
 
     if not state.get("worker_started"):
         state["worker_started"] = True
