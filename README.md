@@ -1,4 +1,18 @@
-# Prompt Queue for Forge Neo
+# FORK
+
+This fork is a quick modification of the original, it only adds the compatibility for 
+[my userscript](https://github.com/masterofobzene/UserScriptRepo/blob/main/INFOS/SDForge.md) for browsing and saving each generated image in the gallery browser with
+hotkeys for easy management. 
+
+
+<img height="400" alt="ZQpcFLwlwm" src="https://github.com/user-attachments/assets/ef2a5906-d890-4967-9b48-20e1abb2b9cc" />
+
+
+
+
+
+
+# Job Queue for Forge Neo
 
 Queue up many generations while one is running, the way ComfyUI does.
 
@@ -88,14 +102,11 @@ Do not expose Forge to an untrusted network.
 - If you add, remove or update an extension after queuing, the page layout
   changes and old waiting jobs can no longer be read. They fail with a clear
   message; queue them again.
-- Results are saved by Forge as usual (your normal output folder). If saving is
-  turned off, the queue keeps its own copy until you remove the job.
+- ~~Results are saved by Forge as usual (your normal output folder).~~ 
+  The results were NOT saved by forge "as usual" and that is why this fork exists.
+  Output folder was ignored. Now it works as intended, plus you have a better image browser to
+  choose which ones to save.
 
-## Tests
-
-```
-python tests/test_store.py
-```
 
 ## License
 
